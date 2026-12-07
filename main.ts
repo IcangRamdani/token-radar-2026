@@ -1,7 +1,7 @@
-// Token Radar entry (Node 22, standard library only), model radar-2.
+// Token Radar entry (Node 22, standard library only), model radar-3.
 //
 // Reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>),
-// ranks 198 pre-token protocols (40 watchlist + 158 below the floor),
+// ranks 198 pre-token protocols (40 watchlist + 158 below the floor) with a fitted two-part model,
 // scores every rankable pre-token protocol with lib/model.ts, writes the
 // ranked board to /output/board.json, writes the dashboard data beside the
 // page, copies dashboard/ and screenshots/ to /output, and writes
