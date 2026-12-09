@@ -28,9 +28,9 @@
 //   4. Uncertainty & Farm Economics:
 //        - Pairs bootstrap (B = 200, Mulberry32 fixed seed) -> rank_p10/50/90,
 //          rank_width, top20_prob, ev_p25_usd, ev_p75_usd.
-//        - Chain-aware farm economics ($1,000 default capital, 5% airdrop pool,
+//        - Chain-aware farm economics ($7,500 default capital, 7.5% airdrop pool,
 //          1.25x sybil dilution, lowest-gas chain routing, category fees, 3% p.a.
-//          opportunity cost) -> net EV, net $/hour, verdict (FARM/WATCH/WAIT/SKIP),
+//          opportunity cost) -> net EV, net $/hour, verdict (FARM/MARGINAL/WATCH/WAIT/SKIP),
 //          and 8 concrete costed farm steps per row.
 
 export interface SnapshotProtocol {
@@ -82,8 +82,8 @@ export const MODEL: ModelConstants = {
   unknown_age_days: 365,
   chain_bonus: 0.02,
   chain_bonus_max: 4,
-  default_capital_usd: 1000,
-  airdrop_pool_pct: 0.05,
+  default_capital_usd: 7500,
+  airdrop_pool_pct: 0.075,
   sybil_dilution: 1.25,
   opp_cost_rate: 0.03,
 };
@@ -96,13 +96,13 @@ export const EARLY_ROWS = 10000;
 /** Carry all non-CEX live-token peers for full ledger parity and size-curve scatter plots. */
 export const LIVE_ROWS = 10000;
 
-export const DEFAULT_CAPITAL_USD = 1000;
-export const AIRDROP_POOL_PCT = 0.05;
+export const DEFAULT_CAPITAL_USD = 7500;
+export const AIRDROP_POOL_PCT = 0.075;
 export const SYBIL_DILUTION = 1.25;
 export const OPP_COST_RATE = 0.03;
 
 export type SecondaryFeature = 'growth' | 'age' | 'chains';
-export type Verdict = 'FARM' | 'WATCH' | 'WAIT' | 'SKIP';
+export type Verdict = 'FARM' | 'MARGINAL' | 'WATCH' | 'WAIT' | 'SKIP';
 
 export interface SizeCurveFit {
   intercept: number;
@@ -110,6 +110,7 @@ export interface SizeCurveFit {
   beta_growth: number;
   beta_age: number;
   beta_chains: number;
+  beta_extra?: number;
   active_features: SecondaryFeature[];
   lambda_feat: number;
   huber_delta: number;
@@ -163,6 +164,31 @@ export interface AblationEntry {
   wf_delta_miss: number;
 }
 
+export interface OddsAblationEntry {
+  feature: string;
+  kept: boolean;
+  oof_delta_auc: number;
+  oof_delta_brier: number;
+  wf_delta_auc: number;
+  wf_delta_brier: number;
+}
+
+export interface RangeHonestyReport {
+  wf_n: number;
+  p25_p75_wf: number;
+  p10_p90_wf: number;
+  kf_n: number;
+  p25_p75_kf: number;
+  p10_p90_kf: number;
+}
+
+export interface GiantEntry {
+  slug: string;
+  name: string;
+  tvl_usd: number;
+  reason: string;
+}
+
 export interface ValidationReport {
   cv_miss: number;
   wf_miss: number;
@@ -183,6 +209,8 @@ export interface ValidationReport {
   odds_kfold: OddsOOSMetrics;
   odds_walkforward: OddsOOSMetrics;
   ablation: AblationEntry[];
+  odds_ablation: OddsAblationEntry[];
+  range_honesty: RangeHonestyReport;
   wf_undated_train_count: number;
 }
 
@@ -363,6 +391,7 @@ export interface RadarData {
   launch_odds_fit: LaunchOddsFit;
   validation: ValidationReport;
   ledger: UniverseLedger;
+  giants: GiantEntry[];
   watchlist_size: number;
   board_size: number;
   early_size: number;
@@ -573,6 +602,7 @@ export interface UniversePartition {
   cleanLive: SnapshotProtocol[];
   oddsPool: SnapshotProtocol[];
   ledger: UniverseLedger;
+  giants: GiantEntry[];
 }
 
 export function classifyUniverse(snapshot: Snapshot): UniversePartition {
@@ -583,9 +613,18 @@ export function classifyUniverse(snapshot: Snapshot): UniversePartition {
   const cleanLive: SnapshotProtocol[] = [];
   const oddsPool: SnapshotProtocol[] = [];
   const excludedCounts = new Map<string, number>();
+  const excludedEntries: GiantEntry[] = [];
 
-  const bumpExcluded = (reason: string): void => {
+  const bumpExcluded = (reason: string, p?: SnapshotProtocol): void => {
     excludedCounts.set(reason, (excludedCounts.get(reason) ?? 0) + 1);
+    if (p !== undefined) {
+      excludedEntries.push({
+        slug: p.slug,
+        name: p.name,
+        tvl_usd: p.tvl_usd,
+        reason,
+      });
+    }
   };
 
   for (const p of snapshot.protocols) {
@@ -599,20 +638,22 @@ export function classifyUniverse(snapshot: Snapshot): UniversePartition {
     } else if (!isPreToken(p) && p.category !== 'CEX') {
       liveNonCex.push(p);
     } else {
-      if (p.category === 'CEX') bumpExcluded('CEX (exchange custody)');
-      else if (EXCLUDED_CATEGORIES.has(p.category ?? '')) bumpExcluded(`Excluded category: ${p.category}`);
-      else if (VERSIONED.test(p.name)) bumpExcluded('Versioned deployment');
-      else if (WRAPPED_WORD.test(p.name)) bumpExcluded('Wrapped or staked product');
-      else if (EXCHANGE_PREFIX.test(p.name)) bumpExcluded('Exchange-branded product');
-      else if (p.tvl_usd <= 0) bumpExcluded('Zero TVL');
-      else bumpExcluded('Other excluded');
+      if (p.category === 'CEX') bumpExcluded('CEX (exchange custody)', p);
+      else if (EXCLUDED_CATEGORIES.has(p.category ?? '')) bumpExcluded(`Excluded category: ${p.category}`, p);
+      else if (VERSIONED.test(p.name)) bumpExcluded('Versioned deployment', p);
+      else if (WRAPPED_WORD.test(p.name)) bumpExcluded('Wrapped or staked product', p);
+      else if (EXCHANGE_PREFIX.test(p.name)) bumpExcluded('Exchange-branded product', p);
+      else if (p.tvl_usd <= 0) bumpExcluded('Zero TVL', p);
+      else bumpExcluded('Other excluded', p);
     }
   }
 
   earlyAll.sort((a, b) => b.tvl_usd - a.tvl_usd || cmpSlug(a.slug, b.slug));
   const early = earlyAll.slice(0, EARLY_ROWS);
   if (earlyAll.length > early.length) {
-    bumpExcluded('Below early row cap');
+    for (const p of earlyAll.slice(EARLY_ROWS)) {
+      bumpExcluded('Below early row cap', p);
+    }
   }
 
   const ranked = [...watchlist, ...early];
@@ -620,6 +661,10 @@ export function classifyUniverse(snapshot: Snapshot): UniversePartition {
     .map(([reason, count]) => ({ reason, count }))
     .sort((a, b) => b.count - a.count || cmpSlug(a.reason, b.reason));
   const excludedTotal = excluded.reduce((acc, b) => acc + b.count, 0);
+  const giants: GiantEntry[] = excludedEntries
+    .slice()
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || cmpSlug(a.slug, b.slug))
+    .slice(0, 6);
 
   const ledger: UniverseLedger = {
     total: snapshot.protocols.length,
@@ -633,24 +678,33 @@ export function classifyUniverse(snapshot: Snapshot): UniversePartition {
     excluded,
   };
 
-  return { watchlist, early, ranked, liveNonCex, cleanLive, oddsPool, ledger };
+  return { watchlist, early, ranked, liveNonCex, cleanLive, oddsPool, ledger, giants };
 }
 
 // ------------------------------------------------------------------ 3. Size-Curve (Huber IRLS + EB Shrinkage)
+
+export type ExtraFeatureFn = (p: SnapshotProtocol) => number;
 
 export interface SizeCurveConfig {
   active_features: SecondaryFeature[];
   lambda_feat: number;
   shrinkage_m0: number;
   use_category?: boolean;
+  extra_feature?: ExtraFeatureFn;
 }
 
-function sizeFeatures(p: SnapshotProtocol, asOf: string, active: readonly SecondaryFeature[]): number[] {
+function sizeFeatures(
+  p: SnapshotProtocol,
+  asOf: string,
+  active: readonly SecondaryFeature[],
+  extraFeature?: ExtraFeatureFn,
+): number[] {
   const age = ageDays(asOf, p.listed_at);
   const x: number[] = [1, Math.log(Math.max(p.tvl_usd, 1))];
   if (active.includes('growth')) x.push(clamp(finite(p.change_7d, 0), -60, 120) / 100);
   if (active.includes('age')) x.push(Math.log(1 + Math.min(age ?? 365, 1825) / 365));
   if (active.includes('chains')) x.push(Math.log(1 + Math.max(p.chains.length, 1)));
+  if (extraFeature !== undefined) x.push(extraFeature(p));
   return x;
 }
 
@@ -663,8 +717,9 @@ export function fitSizeCurve(
   const lambda = cfg.lambda_feat;
   const m0 = cfg.shrinkage_m0;
   const useCategory = cfg.use_category ?? true;
+  const extraFeature = cfg.extra_feature;
   const n = cleanLive.length;
-  const X = cleanLive.map((p) => sizeFeatures(p, asOf, active));
+  const X = cleanLive.map((p) => sizeFeatures(p, asOf, active, extraFeature));
   const y = cleanLive.map((p) => Math.log(Math.max(p.mcap_usd ?? 1, 1)));
   const d = X.length > 0 ? X[0]!.length : 2;
 
@@ -753,6 +808,7 @@ export function fitSizeCurve(
   const betaGrowth = active.includes('growth') ? beta[idx++]! : 0;
   const betaAge = active.includes('age') ? beta[idx++]! : 0;
   const betaChains = active.includes('chains') ? beta[idx++]! : 0;
+  const betaExtra = extraFeature !== undefined ? beta[idx++]! : undefined;
 
   return {
     intercept: round4(beta[0] ?? 0),
@@ -760,6 +816,7 @@ export function fitSizeCurve(
     beta_growth: round4(betaGrowth),
     beta_age: round4(betaAge),
     beta_chains: round4(betaChains),
+    ...(betaExtra !== undefined ? { beta_extra: round4(betaExtra) } : {}),
     active_features: active,
     lambda_feat: lambda,
     huber_delta: round4(delta),
@@ -787,6 +844,7 @@ export function predictSizeCurve(
   p: Pick<SnapshotProtocol, 'tvl_usd' | 'change_7d' | 'listed_at' | 'chains' | 'category'>,
   asOf: string,
   fit: SizeCurveFit,
+  extraValue?: number,
 ): SizePrediction {
   const age = ageDays(asOf, p.listed_at);
   const xTvl = Math.log(Math.max(p.tvl_usd, 1));
@@ -797,8 +855,9 @@ export function predictSizeCurve(
   const growthTerm = fit.beta_growth * xGrowth;
   const ageTerm = fit.beta_age * xAge;
   const chainTerm = fit.beta_chains * xChains;
+  const extraTerm = fit.beta_extra !== undefined && extraValue !== undefined ? fit.beta_extra * extraValue : 0;
 
-  const y0 = fit.intercept + fit.beta_tvl * xTvl + growthTerm + ageTerm + chainTerm;
+  const y0 = fit.intercept + fit.beta_tvl * xTvl + growthTerm + ageTerm + chainTerm + extraTerm;
   const catAlpha = p.category !== null ? (fit.category_effects[p.category]?.alpha ?? 0) : 0;
   const yHat = y0 + catAlpha;
   const halfIqr = 0.6745 * fit.residual_sd;
@@ -822,6 +881,7 @@ export interface LaunchOddsConfig {
   lambda_l2: number;
   cat_smoothing_m?: number;
   temperature?: number;
+  extra_feature?: ExtraFeatureFn;
 }
 
 export function fitLaunchOdds(
@@ -832,6 +892,7 @@ export function fitLaunchOdds(
   const N = oddsPool.length;
   const lambda2 = cfg.lambda_l2;
   const mCat = cfg.cat_smoothing_m ?? 10;
+  const extraFeature = cfg.extra_feature;
   const y = oddsPool.map((p) => (isPreToken(p) ? 0 : 1));
   const nLive = y.reduce((a, b) => a + b, 0);
   const baseRate = clamp(nLive / Math.max(N, 1), 1e-4, 1 - 1e-4);
@@ -866,7 +927,7 @@ export function fitLaunchOdds(
 
   const rawVector = (p: SnapshotProtocol): number[] => {
     const age = ageDays(asOf, p.listed_at);
-    return [
+    const vec = [
       Math.log(Math.max(p.tvl_usd, 1)),
       Math.log(1 + Math.min(age ?? ageFallback, 2555) / 365),
       p.listed_at === null ? 1 : 0,
@@ -874,10 +935,12 @@ export function fitLaunchOdds(
       Math.log(1 + Math.max(p.chains.length, 1)),
       p.category !== null ? (catLogOdds[p.category] ?? 0) : 0,
     ];
+    if (extraFeature !== undefined) vec.push(extraFeature(p));
+    return vec;
   };
 
   const U = oddsPool.map(rawVector);
-  const d = 6;
+  const d = extraFeature !== undefined ? 7 : 6;
   const means = new Array<number>(d).fill(0);
   const stds = new Array<number>(d).fill(1);
   for (let j = 0; j < d; j++) {
@@ -969,6 +1032,7 @@ export function launchLogit(
   p: Pick<SnapshotProtocol, 'tvl_usd' | 'change_7d' | 'listed_at' | 'chains' | 'category'>,
   asOf: string,
   fit: LaunchOddsFit,
+  extraValue?: number,
 ): number {
   const age = ageDays(asOf, p.listed_at);
   const u = [
@@ -979,8 +1043,12 @@ export function launchLogit(
     Math.log(1 + Math.max(p.chains.length, 1)),
     p.category !== null ? (fit.cat_log_odds[p.category] ?? 0) : 0,
   ];
+  if (fit.weights.length > 6 && extraValue !== undefined) {
+    u.push(extraValue);
+  }
   let eta = fit.intercept;
-  for (let j = 0; j < 6; j++) {
+  const d = Math.min(u.length, fit.weights.length);
+  for (let j = 0; j < d; j++) {
     eta += fit.weights[j]! * ((u[j]! - fit.means[j]!) / Math.max(fit.stds[j]!, 1e-6));
   }
   return eta;
@@ -990,8 +1058,9 @@ export function predictLaunchOdds(
   p: Pick<SnapshotProtocol, 'tvl_usd' | 'change_7d' | 'listed_at' | 'chains' | 'category'>,
   asOf: string,
   fit: LaunchOddsFit,
+  extraValue?: number,
 ): number {
-  const eta = launchLogit(p, asOf, fit);
+  const eta = launchLogit(p, asOf, fit, extraValue);
   const temp = Math.max(fit.temperature, 0.1);
   return round4(clamp(sigmoid(eta / temp), 0.05, 0.95));
 }
@@ -1148,7 +1217,8 @@ export function evaluateOOS(snapshot: Snapshot, partition?: UniversePartition): 
       const test = sortedLive.filter((_, i) => i % 5 === f);
       const fit = fitSizeCurve(train, asOf, cfg);
       for (const p of test) {
-        preds.push(predictSizeCurve(p, asOf, fit).conditional_value_usd);
+        const extraVal = cfg.extra_feature !== undefined ? cfg.extra_feature(p) : undefined;
+        preds.push(predictSizeCurve(p, asOf, fit, extraVal).conditional_value_usd);
         actuals.push(p.mcap_usd!);
       }
     }
@@ -1176,7 +1246,8 @@ export function evaluateOOS(snapshot: Snapshot, partition?: UniversePartition): 
       if (test.length === 0) continue;
       const fit = fitSizeCurve(train, asOf, cfg);
       for (const p of test) {
-        preds.push(predictSizeCurve(p, asOf, fit).conditional_value_usd);
+        const extraVal = cfg.extra_feature !== undefined ? cfg.extra_feature(p) : undefined;
+        preds.push(predictSizeCurve(p, asOf, fit, extraVal).conditional_value_usd);
         actuals.push(p.mcap_usd!);
       }
     }
@@ -1273,11 +1344,127 @@ export function evaluateOOS(snapshot: Snapshot, partition?: UniversePartition): 
     }
   }
 
+  // Placebo / rejected-candidate definitions strictly from snapshot fields
+  const nextGrowthBySlug = new Map<string, number>();
+  for (let i = 0; i < snapshot.protocols.length; i++) {
+    const cur = snapshot.protocols[i]!;
+    const nxt = i + 1 < snapshot.protocols.length ? snapshot.protocols[i + 1]! : null;
+    const val = nxt !== null && nxt.change_7d !== null
+      ? clamp(finite(nxt.change_7d, 0), -60, 120) / 100
+      : 0;
+    nextGrowthBySlug.set(cur.slug, val);
+  }
+
+  const slugLenFn: ExtraFeatureFn = (p) => Math.log(Math.max(p.slug.length, 1));
+  const otherGrowthFn: ExtraFeatureFn = (p) => nextGrowthBySlug.get(p.slug) ?? 0;
+  const carryXFn: ExtraFeatureFn = (p) => {
+    const age = ageDays(asOf, p.listed_at);
+    return (clamp(finite(p.change_7d, 0), -60, 120) / 100) * Math.log(1 + Math.min(age ?? 365, 1825) / 365);
+  };
+  const buildFamRateFn = (pool: readonly SnapshotProtocol[]): ExtraFeatureFn => {
+    const counts = new Map<string | null, { total: number; live: number }>();
+    for (const q of pool) {
+      let st = counts.get(q.category);
+      if (st === undefined) {
+        st = { total: 0, live: 0 };
+        counts.set(q.category, st);
+      }
+      st.total += 1;
+      st.live += isPreToken(q) ? 0 : 1;
+    }
+    return (p: SnapshotProtocol): number => {
+      const st = counts.get(p.category);
+      return st !== undefined && st.total > 0 ? st.live / st.total : 0;
+    };
+  };
+
+  // Evaluate size-curve placebo / candidate terms against the final gated base
+  const sizePlacebos: { name: string; fn: ExtraFeatureFn }[] = [
+    { name: 'sluglen', fn: slugLenFn },
+    { name: 'othergrowth', fn: otherGrowthFn },
+    { name: 'carryx', fn: carryXFn },
+    { name: 'famrate', fn: buildFamRateFn(snapshot.protocols) },
+  ];
+  for (const { name, fn } of sizePlacebos) {
+    const trialCfg: SizeCurveConfig = {
+      active_features: chosenFeatures,
+      lambda_feat: bestLambda,
+      shrinkage_m0: bestM0,
+      use_category: true,
+      extra_feature: fn,
+    };
+    const kf = runSizeKFold(trialCfg);
+    const wf = runSizeWalkForward(trialCfg);
+    const dKfMae = round4(kf.log_mae - baseKf.log_mae);
+    const dWfMae = round4(wf.log_mae - baseWf.log_mae);
+    const dKfMiss = round3(kf.med_miss_factor - baseKf.med_miss_factor);
+    const dWfMiss = round3(wf.med_miss_factor - baseWf.med_miss_factor);
+    const passesBoth = (kf.log_mae < baseKf.log_mae || kf.med_miss_factor < baseKf.med_miss_factor)
+      && (wf.log_mae < baseWf.log_mae || wf.med_miss_factor < baseWf.med_miss_factor)
+      && kf.log_mae <= baseKf.log_mae + 1e-6
+      && wf.log_mae <= baseWf.log_mae + 1e-6;
+    ablation.push({
+      feature: name,
+      kept: passesBoth,
+      kfold_delta_mae: dKfMae,
+      wf_delta_mae: dWfMae,
+      kfold_delta_miss: dKfMiss,
+      wf_delta_miss: dWfMiss,
+    });
+  }
+
   const finalSizeCfg: SizeCurveConfig = {
     active_features: chosenFeatures,
     lambda_feat: bestLambda,
     shrinkage_m0: bestM0,
     use_category: true,
+  };
+
+  // Empirical range honesty on walk-forward and K-fold splits using each split's residual_sd
+  let wfRangeN = 0;
+  let wfIn50 = 0;
+  let wfIn80 = 0;
+  for (let blk = 0; blk < 3; blk++) {
+    const train = [...undatedLive, ...datedLive.slice(0, wfSizeCuts[blk]!)];
+    const test = datedLive.slice(wfSizeCuts[blk]!, wfSizeCuts[blk + 1]!);
+    if (test.length === 0) continue;
+    const fit = fitSizeCurve(train, asOf, finalSizeCfg);
+    const half50 = 0.6745 * fit.residual_sd;
+    const half80 = 1.2816 * fit.residual_sd;
+    for (const p of test) {
+      const pred = predictSizeCurve(p, asOf, fit);
+      const actual = p.mcap_usd!;
+      wfRangeN += 1;
+      if (actual >= Math.exp(pred.log_cond - half50) && actual <= Math.exp(pred.log_cond + half50)) wfIn50 += 1;
+      if (actual >= Math.exp(pred.log_cond - half80) && actual <= Math.exp(pred.log_cond + half80)) wfIn80 += 1;
+    }
+  }
+
+  let kfRangeN = 0;
+  let kfIn50 = 0;
+  let kfIn80 = 0;
+  for (let f = 0; f < 5; f++) {
+    const train = sortedLive.filter((_, i) => i % 5 !== f);
+    const test = sortedLive.filter((_, i) => i % 5 === f);
+    const fit = fitSizeCurve(train, asOf, finalSizeCfg);
+    const half50 = 0.6745 * fit.residual_sd;
+    const half80 = 1.2816 * fit.residual_sd;
+    for (const p of test) {
+      const pred = predictSizeCurve(p, asOf, fit);
+      const actual = p.mcap_usd!;
+      kfRangeN += 1;
+      if (actual >= Math.exp(pred.log_cond - half50) && actual <= Math.exp(pred.log_cond + half50)) kfIn50 += 1;
+      if (actual >= Math.exp(pred.log_cond - half80) && actual <= Math.exp(pred.log_cond + half80)) kfIn80 += 1;
+    }
+  }
+
+  const rangeHonesty: RangeHonestyReport = {
+    wf_n: wfRangeN,
+    p25_p75_wf: wfRangeN > 0 ? round4(wfIn50 / wfRangeN) : 0,
+    p10_p90_wf: wfRangeN > 0 ? round4(wfIn80 / wfRangeN) : 0,
+    kf_n: kfRangeN,
+    p25_p75_kf: kfRangeN > 0 ? round4(kfIn50 / kfRangeN) : 0,
+    p10_p90_kf: kfRangeN > 0 ? round4(kfIn80 / kfRangeN) : 0,
   };
 
   // Final Size-Curve OOS metrics vs baselines on identical splits
@@ -1386,6 +1573,75 @@ export function evaluateOOS(snapshot: Snapshot, partition?: UniversePartition): 
     ece: round4(computeEce(wfOddsProbs, wfOddsYs, 5)),
   };
 
+  // 5. Launch Odds Dual-OOS Placebo Gate (lambda_l2 = 5, T = 1.0, anti-leakage per fold/block)
+  const evalOddsGate = (
+    extraForTrain?: (train: readonly SnapshotProtocol[]) => ExtraFeatureFn,
+  ): { oofAuc: number; oofBrier: number; wfAuc: number; wfBrier: number } => {
+    const gateLam = 5.0;
+    const oofProbs: number[] = [];
+    const oofYs: number[] = [];
+    for (let f = 0; f < 5; f++) {
+      const train = [
+        ...liveOdds.filter((_, i) => i % 5 !== f),
+        ...preOdds.filter((_, i) => i % 5 !== f),
+      ];
+      const test = [
+        ...liveOdds.filter((_, i) => i % 5 === f),
+        ...preOdds.filter((_, i) => i % 5 === f),
+      ];
+      const extraFn = extraForTrain !== undefined ? extraForTrain(train) : undefined;
+      const fit = fitLaunchOdds(train, asOf, { lambda_l2: gateLam, temperature: 1.0, extra_feature: extraFn });
+      for (const p of test) {
+        const extraVal = extraFn !== undefined ? extraFn(p) : undefined;
+        oofProbs.push(predictLaunchOdds(p, asOf, fit, extraVal));
+        oofYs.push(isPreToken(p) ? 0 : 1);
+      }
+    }
+    const oofAuc = computeRocAuc(oofProbs, oofYs);
+    const oofBrier = computeBrier(oofProbs, oofYs).brier;
+
+    const wfProbs: number[] = [];
+    const wfYs: number[] = [];
+    for (let blk = 0; blk < 3; blk++) {
+      const train = [...undatedOdds, ...datedOdds.slice(0, wfOddsCuts[blk]!)];
+      const test = datedOdds.slice(wfOddsCuts[blk]!, wfOddsCuts[blk + 1]!);
+      if (test.length === 0) continue;
+      const extraFn = extraForTrain !== undefined ? extraForTrain(train) : undefined;
+      const fit = fitLaunchOdds(train, asOf, { lambda_l2: gateLam, temperature: 1.0, extra_feature: extraFn });
+      for (const p of test) {
+        const extraVal = extraFn !== undefined ? extraFn(p) : undefined;
+        wfProbs.push(predictLaunchOdds(p, asOf, fit, extraVal));
+        wfYs.push(isPreToken(p) ? 0 : 1);
+      }
+    }
+    const wfAuc = computeRocAuc(wfProbs, wfYs);
+    const wfBrier = computeBrier(wfProbs, wfYs).brier;
+    return { oofAuc, oofBrier, wfAuc, wfBrier };
+  };
+
+  const baseOddsGate = evalOddsGate();
+  const oddsPlacebos: { name: string; forTrain: (train: readonly SnapshotProtocol[]) => ExtraFeatureFn }[] = [
+    { name: 'sluglen', forTrain: () => slugLenFn },
+    { name: 'othergrowth', forTrain: () => otherGrowthFn },
+    { name: 'carryx', forTrain: () => carryXFn },
+    { name: 'famrate', forTrain: (train) => buildFamRateFn(train) },
+  ];
+  const oddsAblation: OddsAblationEntry[] = oddsPlacebos.map(({ name, forTrain }) => {
+    const res = evalOddsGate(forTrain);
+    const passesAll = res.oofAuc > baseOddsGate.oofAuc
+      && res.oofBrier < baseOddsGate.oofBrier
+      && res.wfAuc > baseOddsGate.wfAuc
+      && res.wfBrier < baseOddsGate.wfBrier;
+    return {
+      feature: name,
+      kept: passesAll,
+      oof_delta_auc: round4(res.oofAuc - baseOddsGate.oofAuc),
+      oof_delta_brier: round4(res.oofBrier - baseOddsGate.oofBrier),
+      wf_delta_auc: round4(res.wfAuc - baseOddsGate.wfAuc),
+      wf_delta_brier: round4(res.wfBrier - baseOddsGate.wfBrier),
+    };
+  });
+
   // Fit final production models on full training universes
   const sizeFit = fitSizeCurve(cleanLive, asOf, finalSizeCfg);
   const oddsFit = fitLaunchOdds(oddsPool, asOf, { lambda_l2: bestLam2, temperature: bestTemp });
@@ -1410,6 +1666,8 @@ export function evaluateOOS(snapshot: Snapshot, partition?: UniversePartition): 
     odds_kfold: bestOddsKf,
     odds_walkforward: oddsWf,
     ablation,
+    odds_ablation: oddsAblation,
+    range_honesty: rangeHonesty,
     wf_undated_train_count: undatedLive.length,
   };
 
@@ -1577,10 +1835,11 @@ export function classifyVerdict(
   ageDaysVal: number | null,
   rankWidth: number,
 ): Verdict {
-  // FARM bar is set where the data actually reaches: the best net $/hr on
-  // this board is ~$11, so a $15 bar would leave the FARM lane empty.
+  // FARM requires a worthwhile hourly wage ($5+/hr) and >=35% launch odds;
+  // MARGINAL captures positive net EV earning $1-$5/hr below the FARM bar.
   if (netEvUsd > 0 && netPerHour >= 5 && launchOdds >= 0.35) return 'FARM';
-  if (netEvUsd > 0 && (netPerHour >= 2 || (expectedValueUsd >= 5_000_000 && launchOdds >= 0.3))) return 'WATCH';
+  if (netEvUsd > 0 && netPerHour >= 1) return 'MARGINAL';
+  if (netEvUsd > 0 && expectedValueUsd >= 5_000_000 && launchOdds >= 0.3) return 'WATCH';
   if (netEvUsd > -10 && (launchOdds < 0.35 || (ageDaysVal !== null && ageDaysVal < 90) || rankWidth > 60)) return 'WAIT';
   return 'SKIP';
 }
@@ -1937,6 +2196,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     launch_odds_fit: oddsFit,
     validation,
     ledger: partition.ledger,
+    giants: partition.giants,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: earlyCount,
